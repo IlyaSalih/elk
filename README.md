@@ -1,14 +1,28 @@
-# Задание 1. Elasticsearch
+# ELK: лог-пайплайн Nginx → Logstash/Filebeat → Elasticsearch → Kibana
 
-Установите и запустите Elasticsearch, после чего поменяйте параметр cluster_name на случайный.
+Сбор и визуализация логов Nginx: два варианта доставки логов в Elasticsearch —
+через Logstash (GELF) и через Filebeat (чтение Docker-логов напрямую) — с
+разбором отладки на каждом шаге.
 
-Приведите скриншот команды 'curl -X GET 'localhost:9200/_cluster/health?pretty', сделанной на сервере с установленным Elasticsearch. Где будет виден нестандартный cluster_name.
-
-## Решение 
-
-Поднимаем elasticsearch в docker
+## Архитектура
 
 ```
+nginx (gelf driver) --udp:12201--> logstash --> elasticsearch <--> kibana
+nginx (docker logs)  <---------- filebeat  -->
+```
+
+Все сервисы подняты как Docker-контейнеры в общей сети `elastic`.
+
+## Стек
+
+- Elasticsearch 8.13.0 — хранилище и поиск по логам
+- Kibana 8.13.0 — визуализация
+- Logstash 8.13.0 — приём логов по GELF/UDP, парсинг, отправка в Elasticsearch
+- Filebeat 8.13.0 — альтернативный сборщик логов, читает их прямо из Docker
+
+## Elasticsearch
+
+```bash
 docker run -d \
   --name elasticsearch \
   -p 9200:9200 \
@@ -18,28 +32,16 @@ docker run -d \
   elasticsearch:8.13.0
 ```
 
-![screenshots](screenshots/elasticsearch.png)
+Проверка: `curl -X GET 'localhost:9200/_cluster/health?pretty'`
 
-# Задание 2. Kibana
+![Elasticsearch запущен, кластер здоров](screenshots/elasticsearch.png)
 
-Установите и запустите Kibana.
+## Kibana
 
-Приведите скриншот интерфейса Kibana на странице http://<ip вашего сервера>:5601/app/dev_tools#/console, где будет выполнен запрос GET /_cluster/health?pretty.
-
-## Решение
-
-Создаем сеть
-```
+```bash
 docker network create elastic
-```
-
-Подключаем контейнер созданый в задании 1 к сети
-```
 docker network connect elastic elasticsearch
-```
 
-Запускаем kibana
-```
 docker run -d \
   --name kibana \
   --network elastic \
@@ -47,18 +49,15 @@ docker run -d \
   -e "ELASTICSEARCH_HOSTS=http://elasticsearch:9200" \
   kibana:8.13.0
 ```
-![screenshots](screenshots/kibana.png)
 
-# Задание 3. Logstash
+![Kibana Dev Tools, health-запрос к Elasticsearch](screenshots/kibana.png)
 
-Установите и запустите Logstash и Nginx. С помощью Logstash отправьте access-лог Nginx в Elasticsearch.
+## Доставка логов через Logstash
 
-Приведите скриншот интерфейса Kibana, на котором видны логи Nginx.
+Nginx отправляет access-логи по GELF/UDP на Logstash, который парсит их по
+конфигу [`logstash/nginx.conf`](logstash/nginx.conf) и пишет в Elasticsearch.
 
-## Решение 
-
-Поднимаем контейнер с Nginx в docker
-```
+```bash
 docker run -d \
   --name nginx \
   --network elastic \
@@ -66,12 +65,7 @@ docker run -d \
   --log-driver gelf \
   --log-opt gelf-address=udp://localhost:12201 \
   nginx:latest
-```
 
-создаем отдельный каталог в корне проекта, в нем размещаем [nginx.conf](logstash/nginx.conf)
-
-Запускаем logstash с монтированием лога nginx и конфига
-```
 docker run -d \
   --name logstash \
   --network elastic \
@@ -80,25 +74,23 @@ docker run -d \
   logstash:8.13.0 \
   logstash -f /usr/share/logstash/pipeline/nginx.conf
 ```
-![screenshots](screenshots/logstash.png)
 
-# Задание 4. Filebeat.
+**Отладка:** дефолтный pipeline Logstash конфликтовал с кастомным —
+логи не доходили до Elasticsearch, пока не запустил контейнер с явным указанием
+своего pipeline-файла (`-f nginx.conf`) вместо дефолтного `pipelines.yml`.
+Также порт 12201/udp изначально не был проброшен наружу контейнера — GELF-пакеты
+от Nginx никуда не долетали, пока не добавил `-p 12201:12201/udp`.
 
-Установите и запустите Filebeat. Переключите поставку логов Nginx с Logstash на Filebeat.
+![Логи Nginx в Kibana через Logstash](screenshots/logstash.png)
 
-Приведите скриншот интерфейса Kibana, на котором видны логи Nginx, которые были отправлены через Filebeat.
+## Доставка логов через Filebeat
 
-## Решение 
+Переключил поставку логов с Logstash на Filebeat — он читает Docker-логи
+Nginx напрямую через сокет и файлы контейнера, минуя промежуточный парсинг.
 
-создаем отдельный каталог в корне проекта, в нем размещаем [filebeat.yml](filebeat/filebeat.yml)
-
-меняем имя владельца на root 
-```
+```bash
 sudo chown root:root ~/projects/elk/filebeat/filebeat.yml
-```
 
-запускаем Filebeat
-```
 docker run -d \
   --name filebeat \
   --network elastic \
@@ -107,6 +99,13 @@ docker run -d \
   -v /var/lib/docker/containers:/var/lib/docker/containers:ro \
   -v /var/run/docker.sock:/var/run/docker.sock:ro \
   docker.elastic.co/beats/filebeat:8.13.0
-  ```
+```
 
-  ![screenshots](screenshots/filebeat.png)
+**Отладка:** Filebeat отказывался стартовать, пока конфиг `filebeat.yml`
+имел групповые/прочие права на запись — Beats требует, чтобы владельцем
+файла конфигурации был root и права были ужесточены (`chown root:root`,
+никаких `go-w`), иначе он считает файл небезопасным и не запускается.
+
+![Логи Nginx в Kibana через Filebeat](screenshots/filebeat.png)
+
+
